@@ -28,7 +28,7 @@
 // line means the asset had no candle at the next step and the order was rejected, so the
 // position state does not change. A malformed line is answered with a hold.
 
-const STEP_MS = 15 * 60_000;
+const STEP_MS = 900_000; // one 15-minute step, in ms
 const QTY_PER_UNIT = 10n ** 12n;
 const BUY_PCT = 33;
 const SELL_PCT = 100;
@@ -38,10 +38,14 @@ const MIN_HISTORY = 49; // prior closes needed before any entry (covers all look
 const LAST_ENTRY_STEP = 283; // no new entries once an asset has seen this many closes
 const HOLD = { action: 'hold' } as const;
 
-/** value(q, p) = floor(q * p / 10^12): the pBTC q units are worth at price p. */
-const value = (qty: bigint, price: bigint): bigint => (qty * price) / QTY_PER_UNIT;
-/** afterFee(x) = floor(x * 9970 / 10000): the 0.3% fee. */
-const afterFee = (x: bigint): bigint => (x * 9970n) / 10000n;
+/** valueOf(q, p) = floor(q * p / 10^12): the pBTC q units are worth at price p. */
+function valueOf(qty: bigint, price: bigint): bigint {
+  return (qty * price) / QTY_PER_UNIT;
+}
+/** netOfFee(x) = floor(x * 9970 / 10000): the 0.3% fee. */
+function netOfFee(x: bigint): bigint {
+  return (x * 9970n) / 10000n;
+}
 
 /** One asset's state: its prior closes, whether it holds some, a pending order, its peak. */
 interface AssetState {
@@ -71,7 +75,7 @@ function equity(): bigint {
   for (const [a, q] of qty) {
     if (q > 0n) {
       const st = assets.get(a) as AssetState;
-      e += value(q, st.closes[st.closes.length - 1] as bigint);
+      e += valueOf(q, st.closes[st.closes.length - 1] as bigint);
     }
   }
   return e;
@@ -84,6 +88,55 @@ function sumLast(xs: bigint[], n: number): bigint {
   return s;
 }
 
+/** Read one stdin line as a candle, or null when the line is not a readable candle. */
+function readCandle(line: string): { asset: string; t: number; open: bigint; close: bigint } | null {
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    // Not JSON: keep the null and reject below.
+  }
+  if (parsed === null || typeof parsed !== 'object') return null;
+  const fields = parsed as { asset?: unknown; t?: unknown; open?: unknown; close?: unknown };
+  const asset = fields.asset;
+  const t = fields.t;
+  const open = fields.open;
+  const close = fields.close;
+  if (typeof asset !== 'string') return null;
+  if (!Number.isSafeInteger(t)) return null;
+  if (typeof open !== 'string' || typeof close !== 'string') return null;
+  if (!/^\d{1,20}$/.test(open) || !/^\d{1,20}$/.test(close)) return null;
+  return { asset, t: t as number, open: BigInt(open), close: BigInt(close) };
+}
+
+/**
+ * Settle a pending order that filled at this candle's open. A sell turns the whole pending
+ * quantity into BTC at the open, fee taken, and clears the position; a buy spends its amount
+ * for units at the open and records the fill open as the trailing peak. A buy whose quantity
+ * floors to zero takes nothing and leaves the position exactly as it was.
+ */
+function applyFill(
+  asset: string,
+  st: AssetState,
+  p: { side: 'buy' | 'sell'; amount: bigint; t: number },
+  open: bigint,
+): void {
+  if (p.side === 'sell') {
+    const gross = valueOf(p.amount, open);
+    const proceeds = netOfFee(gross);
+    qty.set(asset, (qty.get(asset) as bigint) - p.amount);
+    btc += proceeds;
+    st.held = false;
+    return;
+  }
+  const q = (QTY_PER_UNIT * netOfFee(p.amount)) / open;
+  if (q <= 0n) return;
+  btc -= p.amount;
+  st.peak = open;
+  st.held = true;
+  qty.set(asset, (qty.get(asset) as bigint) + q);
+}
+
 /**
  * The decision for one candle line. Prices are compared as exact integers:
  *   12-step return > +0.5%   <=>  200 * close > 201 * close12Ago
@@ -91,52 +144,20 @@ function sumLast(xs: bigint[], n: number): bigint {
  *   5% below the peak        <=>  20 * close < 19 * peak
  */
 function decide(line: string): object {
-  let c: { asset?: unknown; t?: unknown; open?: unknown; close?: unknown };
-  try {
-    c = JSON.parse(line);
-  } catch {
-    return HOLD;
-  }
-  if (c === null || typeof c !== 'object') return HOLD;
-  const { asset, t, open, close } = c;
-  if (
-    typeof asset !== 'string' ||
-    !Number.isSafeInteger(t) ||
-    typeof open !== 'string' ||
-    typeof close !== 'string' ||
-    !/^[0-9]{1,20}$/.test(open) ||
-    !/^[0-9]{1,20}$/.test(close)
-  ) {
-    return HOLD;
-  }
+  const candle = readCandle(line);
+  if (candle === null) return HOLD;
+  const asset = candle.asset;
   const st = stateFor(asset);
-  const now = t as number;
-  const o = BigInt(open);
-  const cl = BigInt(close);
+  const now = candle.t;
+  const o = candle.open;
+  const cl = candle.close;
 
   // The order decided on this asset's previous line filled at this candle's open only when
   // this is the very next step; a later line means no candle at the next step, so the order
   // was rejected and the position is unchanged. Apply the fill to the mirrored ledger.
-  if (st.pending !== null) {
-    const p = st.pending;
-    st.pending = null;
-    if (now === p.t + STEP_MS) {
-      if (p.side === 'buy') {
-        const q = (afterFee(p.amount) * QTY_PER_UNIT) / o;
-        if (q > 0n) {
-          btc -= p.amount;
-          qty.set(asset, (qty.get(asset) as bigint) + q);
-          st.held = true;
-          st.peak = o;
-        }
-      } else {
-        const gross = value(p.amount, o);
-        btc += afterFee(gross);
-        qty.set(asset, (qty.get(asset) as bigint) - p.amount);
-        st.held = false;
-      }
-    }
-  }
+  const p = st.pending;
+  st.pending = null;
+  if (p !== null && now === p.t + STEP_MS) applyFill(asset, st, p, o);
 
   const closes = st.closes;
   let answer: object = HOLD;
@@ -184,23 +205,27 @@ function decide(line: string): object {
 /**
  * Every line of stdin, split on "\n" alone and decoded as UTF-8: a "\r" stays inside its line
  * (the replay never sends one), an empty line is a line, and a last line with no newline is
- * yielded too. Each is answered before the next is read on.
+ * yielded too. Each is answered before the next is read on. Chunks gather in one buffer that
+ * shrinks as its lines are handed out.
  */
-async function* stdinLines(): AsyncGenerator<string> {
-  let rest: Buffer = Buffer.alloc(0);
-  for await (const chunk of process.stdin as AsyncIterable<Buffer>) {
-    rest = rest.length === 0 ? chunk : Buffer.concat([rest, chunk]);
-    for (let nl = rest.indexOf(0x0a); nl !== -1; nl = rest.indexOf(0x0a)) {
-      yield rest.subarray(0, nl).toString('utf8');
-      rest = rest.subarray(nl + 1);
+async function* readLines() {
+  let pending: Buffer | null = null;
+  for await (const block of process.stdin as AsyncIterable<Buffer>) {
+    pending = pending === null ? block : Buffer.concat([pending, block]);
+    for (;;) {
+      const cut = pending.indexOf(0x0a);
+      if (cut < 0) break;
+      yield pending.subarray(0, cut).toString();
+      pending = pending.subarray(cut + 1);
     }
   }
-  if (rest.length > 0) yield rest.toString('utf8');
+  if (pending !== null && pending.length > 0) yield pending.toString();
 }
 
-for await (const line of stdinLines()) {
+for await (const line of readLines()) {
   // Wait for the pipe to take the answer before reading on: one line out per line in, in lockstep.
-  if (!process.stdout.write(`${JSON.stringify(decide(line))}\n`)) {
-    await new Promise<void>((resolve) => process.stdout.once('drain', resolve));
+  const out = `${JSON.stringify(decide(line))}\n`;
+  if (!process.stdout.write(out)) {
+    await new Promise((resolve) => process.stdout.once('drain', resolve));
   }
 }
