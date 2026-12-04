@@ -28,7 +28,7 @@
 // line means the asset had no candle at the next step and the order was rejected, so the
 // position state does not change. A malformed line is answered with a hold.
 
-const STEP_MS = 900_000; // one 15-minute step, in ms
+const STEP_MS = 15 * 60_000;
 const QTY_PER_UNIT = 10n ** 12n;
 const BUY_PCT = 33;
 const SELL_PCT = 100;
@@ -214,7 +214,7 @@ async function* readLines() {
     pending = pending === null ? block : Buffer.concat([pending, block]);
     for (;;) {
       const cut = pending.indexOf(0x0a);
-      if (cut < 0) break;
+      if (cut === -1) break;
       yield pending.subarray(0, cut).toString();
       pending = pending.subarray(cut + 1);
     }
